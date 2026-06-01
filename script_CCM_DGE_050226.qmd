@@ -1,0 +1,536 @@
+---
+title: "Micractinum conductrix - Paramecium bursaria CCM genes"
+format:
+  html:
+    toc: true
+    number-sections: true
+    embed-resources: true
+author:
+  - name: Caroline Juery
+    orcid: 0000-0001-8073-5629 
+date: "`r Sys.Date()`"
+execute:
+  echo: true
+  warning: false
+---
+
+
+```{r}
+
+
+
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(tidyr)
+  library(stringr)
+  library(ggplot2)
+  library(rnaturalearth)
+  library(rnaturalearthdata)
+  library(maps)
+  library(vegan)
+  library(tibble)
+  library(forcats)
+  library(broom)
+  library(vroom)
+  library(scatterpie)
+  library(scales)
+  library(RColorBrewer)
+  library(data.table)
+  library(ggpp)
+  library(tidytext)
+  library(DESeq2)
+  library(pheatmap)
+  library(ggplot2)
+  library(GenomeInfoDbData)
+  library(apeglm)
+  library(clusterProfiler)
+  library(ggVennDiagram)
+  library(readxl)
+  library(enrichplot)
+  library(treemapify)
+  library(pathview)
+  library(treemap)
+  library(languageserver)
+  library(GOstats)
+  library(GSEABase)
+  library(rrvgo)
+  library(GO.db)
+  library(knitr)
+  library(ggvenn)
+  library(wesanderson)
+  library(KEGGREST)
+  library(Biostrings)
+  library(readxl)
+})
+
+rm(list = ls())
+
+```
+
+# Function for DESeq2
+
+```{r}
+
+
+run_deseq_and_plots <- function(counts_df,
+                                coldata,
+                                coef_name,
+                                prefix = "dataset",
+                                min_total_count = 10,
+                                save_plots = FALSE,
+                                outdir = ".",
+                                fitType = "parametric") {
+
+  # --- Make sure counts are a numeric matrix with rownames = genes ---
+  if (is.data.frame(counts_df)) {
+    # if a geneID column exists, use it as rownames
+    if ("geneID" %in% colnames(counts_df)) {
+      rownames(counts_df) <- counts_df$geneID
+      counts_df$geneID <- NULL
+    }
+    counts_mat <- as.matrix(counts_df)
+  } else {
+    counts_mat <- counts_df
+  }
+
+  storage.mode(counts_mat) <- "integer"
+
+  # --- Build DESeqDataSet ---
+  dds <- DESeq2::DESeqDataSetFromMatrix(
+    countData = counts_mat,
+    colData   = coldata,
+    design    = ~ condition
+  )
+
+  # Filter low-count genes
+  keep <- rowSums(DESeq2::counts(dds)) >= min_total_count
+  dds  <- dds[keep, ]
+
+  # Run DESeq2
+  dds <- DESeq2::DESeq(dds, fitType = fitType)
+
+  # Check coef name exists (prevents lfcShrink error confusion)
+  rn <- DESeq2::resultsNames(dds)
+  if (!coef_name %in% rn) {
+    stop("coef_name not found. Choose one of:\n  ", paste(rn, collapse = "\n  "))
+  }
+
+  # Shrink log2FC
+  res <- DESeq2::lfcShrink(dds, coef = coef_name, type = "apeglm")
+
+  # Results table
+  res_df <- as.data.frame(res)
+
+  if (save_plots) {
+    dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+
+    write.table(
+      res_df,
+      file = file.path(outdir, paste0(prefix, "_DESeq2_results.txt")),
+      sep = "\t", quote = FALSE, col.names = NA
+    )
+
+    pdf(file.path(outdir, paste0(prefix, "_MAplot.pdf")))
+    DESeq2::plotMA(res, ylim = c(-8, 8), main = paste(prefix, "MA plot"))
+    dev.off()
+  }
+
+  # --- Heatmap of top variable genes (still needs vsd) ---
+  vsd <- DESeq2::vst(dds, blind = FALSE)
+
+  var_genes <- apply(SummarizedExperiment::assay(vsd), 1, var)
+  top_genes <- names(sort(var_genes, decreasing = TRUE))[1:min(50, length(var_genes))]
+
+  mat <- SummarizedExperiment::assay(vsd)[top_genes, , drop = FALSE]
+  mat <- mat - rowMeans(mat)
+
+  anno <- data.frame(condition = coldata$condition)
+  rownames(anno) <- rownames(coldata)
+
+  p_heatmap <- pheatmap::pheatmap(
+    mat,
+    annotation_col = anno,
+    show_rownames = FALSE,
+    main = paste(prefix, "top variable genes")
+  )
+
+  if (save_plots) {
+    pdf(file.path(outdir, paste0(prefix, "_heatmap_top50.pdf")))
+    pheatmap::pheatmap(
+      mat,
+      annotation_col = anno,
+      show_rownames = FALSE,
+      main = paste(prefix, "top variable genes")
+    )
+    dev.off()
+  }
+
+  return(list(
+    dds       = dds,
+    res       = res,
+    vsd       = vsd,
+    res_df    = res_df
+  ))
+}
+
+
+```
+
+# Micractinium FL - Symbiotic DESeq2 analysis
+```{r}
+
+#| echo: true
+
+
+Micco_counts <- read_delim(
+  "/home/juery/bork3/Andrea_CCm_genes/Andrea_analysis_lexar/res_DESeq2_Micco_2024/matrix_count_FL_symbiotic_2024_Micco.csv",
+  delim = ";"
+)
+
+Micco_counts <- Micco_counts %>%
+  rename(geneID = ...1)
+colnames(Micco_counts)
+
+
+# Make count matrix: rownames = geneID, columns = samples
+Micco_df <- Micco_counts %>%
+  column_to_rownames("geneID") %>%
+  as.matrix()
+
+storage.mode(Micco_df) <- "integer"   # important for DESeq2
+
+# Build colData
+sample_names <- colnames(Micco_df)
+
+info_Micco <- tibble(
+  sample = sample_names,
+  condition = if_else(grepl("^SRR", sample), "FreeLiving", "symbiotic")
+) %>%
+  mutate(condition = factor(condition, levels = c("FreeLiving", "symbiotic"))) %>%
+  column_to_rownames("sample")
+
+# Run
+Micco_res <- run_deseq_and_plots(
+  counts_df  = Micco_df,
+  coldata    = info_Micco,
+  coef_name  = "condition_symbiotic_vs_FreeLiving",
+  prefix     = "Micco",
+  save_plots = TRUE,
+  outdir     = "/home/juery/bork3/Andrea_CCm_genes/main_DESeq2_analysis/res_DESeq2/"
+)
+
+
+
+readr::write_tsv(
+  Micco_res$res_df,
+  "//home/juery/bork3/Andrea_CCm_genes/main_DESeq2_analysis/res_DESeq2/res_DESeq2_Micco_symb_FL_2026.tsv"
+)
+
+
+```
+
+
+```{r}
+#| label: Micco-PCA
+#| fig-cap: "PCA of samples based on variance-stabilized counts (Symbiotic vs FreeLiving Micractinium)"
+#| echo: true
+#| 
+# Get vsd from the DESeq2 results
+vsd <- Micco_res$vsd
+
+# Compute PCA data using DESeq2 helper
+pca_data  <- plotPCA(vsd, intgroup = "condition", returnData = TRUE)
+percentVar <- round(100 * attr(pca_data, "percentVar"))
+
+# PCA plot with ggplot2
+micco_pca <- ggplot(pca_data, aes(x = PC1, y = PC2, color = condition)) +
+  geom_point(size = 3) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  ggtitle("PCA: FreeLiving vs Symbiotic Micractinium") +
+  theme_bw()
+
+#micco_pca
+
+
+ggsave("/home/juery/bork3/Andrea_CCm_genes/main_DESeq2_analysis/res_DESeq2/Micco_pca.svg", micco_pca, width = 5, height = 5)
+
+
+```
+
+
+```{r}
+#| label: Micco-volcano
+#| fig-cap: "Volcano plot of differential expression (Symbiotic vs FreeLiving Micractinium)"
+#| echo: true
+
+# Get DE results as a data.frame
+res_df <- as.data.frame(Micco_res$res)
+
+# Remove genes with NA padj (to avoid ggplot warnings)
+res_df <- res_df[!is.na(res_df$padj), ]
+
+# Add gene name as a column (if useful later)
+res_df$gene <- rownames(res_df)
+
+# Compute -log10 adjusted p-value
+res_df$neg_log10_padj <- -log10(res_df$padj)
+
+# Flag significant genes (adjust thresholds if you like)
+res_df$significant <- ifelse(
+  res_df$padj < 0.05 & abs(res_df$log2FoldChange) > 1,
+  "yes",
+  "no"
+)
+
+# counts
+n_total <- sum(!is.na(res_df$padj) & !is.na(res_df$log2FoldChange))
+n_up    <- sum(res_df$log2FoldChange >= 1  & res_df$padj < 0.05, na.rm = TRUE)
+n_down  <- sum(res_df$log2FoldChange <= -1 & res_df$padj < 0.05, na.rm = TRUE)
+
+# percentages (of all tested genes)
+p_up   <- 100 * n_up / n_total
+p_down <- 100 * n_down / n_total
+
+micco_volcano <- ggplot(res_df, aes(x = log2FoldChange, y = neg_log10_padj)) +
+  geom_point(aes(color = significant), alpha = 0.6) +
+  scale_color_manual(values = c("no" = "grey50", "yes" = "red")) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  annotate(
+    "text", x = Inf, y = Inf,
+    label = sprintf("UP: %d (%.1f%%)", n_up, p_up),
+    hjust = 1.1, vjust = 1.5,
+    color = "red", size = 4
+  ) +
+  annotate(
+    "text", x = -Inf, y = Inf,
+    label = sprintf("DOWN: %d (%.1f%%)", n_down, p_down),
+    hjust = -0.1, vjust = 1.5,
+    color = "blue", size = 4
+  ) +
+  theme_bw() +
+  xlab("log2 fold change (Symbiotic / FreeLiving)") +
+  ylab("-log10 adjusted p-value") +
+  ggtitle("Volcano plot: FreeLiving vs Symbiotic Micractinium")
+
+#micco_volcano
+
+ggsave("/home/juery/bork3/Andrea_CCm_genes/main_DESeq2_analysis/res_DESeq2/Micco_volcano.svg", micco_volcano, width = 5, height = 5)
+
+```
+
+# Foccus on CCM genes
+
+```{r, fig.width=14, fig.height=18, out.width="100%"}
+
+#| fig-width: 14
+#| fig-height: 18
+#| out-width: "100%"
+#| label: Param-volcano
+
+#| echo: true
+
+data <- read_tsv("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/DESeq2_res_CCM_genes.txt")
+#head(data)
+cat("DESeq2_res_CCM_genes")
+colnames(data)
+head(data)
+
+# 1. Filter significant genes and prep for plotting
+data_heat <- data %>%
+  mutate(
+    Pfam_desc = case_when(
+      Pfam_desc == "Limiting_CO2-inducible_proteins_B/C_beta_carbonyic_anhydrases" ~
+        "Limiting_CO2-inducible_CA",
+      Pfam_desc == "Bestrophin,_RFP-TM,_chloride_channel" ~
+        "Bestrophin",
+      Pfam_desc =="Mog1p_PsbP" ~ "EPCY1_CsLinker", 
+      TRUE ~ Pfam_desc
+    ),
+    seqid_clean = str_remove(seqid, "^PBUR\\.Dd1\\.1"),
+    gene_pfam = paste(seqid_clean, Pfam_desc, sep = " | "),
+    gene_pfam = fct_reorder(gene_pfam, log2FoldChange),
+    label_status_fc = paste0(FC2_status, "_", round(log2FoldChange, 1))
+  ) %>%
+   mutate(
+    organism = case_when(
+      organism == "micractinium" ~ "Micractinium\nconductrix",
+      organism == "paramecium"   ~ "Paramecium\nbursaria",
+      TRUE ~ organism
+    )
+  ) 
+#head(data_heat)
+data_heat <- data_heat %>%
+  mutate(
+    gene_pfam_wrapped = str_wrap(gene_pfam, width = 45)
+  )
+
+# 2. Heatmap: each gene is a row, color = log2FoldChange
+
+andrea_p <- ggplot(
+  data_heat,
+  aes(x = "log2FC", y = gene_pfam, fill = log2FoldChange)
+) +
+  geom_tile() +
+
+  # ← Add both FC2_status + 1-decimal FC number
+  geom_text(aes(label = label_status_fc), size = 5) +
+
+  facet_wrap(~ organism, scales = "free_y") +
+  scale_fill_gradient2(
+    low  = "chocolate2",
+    mid  = "white",
+    high = "chartreuse4",
+    midpoint = 0
+  ) +
+  labs(
+    x = "",
+    y = "Gene | Pfam description",
+    fill = "log2FC"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_blank(),
+    axis.title.x = element_blank(),
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    axis.text.y = element_text(size = 14)
+  )
+
+
+#andrea_p
+
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM.png",
+       andrea_p, width = 24, height = 20, dpi = 300)
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM.pdf",
+       andrea_p, width = 24, height = 20)
+
+
+
+# Plot with only micractinium and with Pfam in the name
+print(data_heat, n = 3, width = Inf)
+
+data_heat <- data %>%
+  mutate(
+    Pfam = str_remove(Pfam, "\\..*$"),
+    Pfam_desc = case_when(
+      Pfam_desc == "Limiting_CO2-inducible_proteins_B/C_beta_carbonyic_anhydrases" ~
+        "Limiting_CO2-inducible_CA_LiCB",
+      Pfam_desc =="Mog1p_PsbP" ~ "EPCY1_CsLinker_Mog1p_PsbP", 
+      TRUE ~ Pfam_desc
+    ),
+    seqid_clean = str_remove(seqid, "^PBUR\\.Dd1\\.1"),
+    gene_pfam = paste(seqid_clean,Pfam, Pfam_desc, sep = " | "),
+    gene_pfam = fct_reorder(gene_pfam, log2FoldChange),
+    label_status_fc = paste0(FC2_status, " = ", round(log2FoldChange, 1))
+  ) %>%
+   mutate(
+    organism = case_when(
+      organism == "micractinium" ~ "Micractinium\nconductrix",
+      organism == "paramecium"   ~ "Paramecium\nbursaria",
+      TRUE ~ organism
+    )
+  ) 
+head(data_heat)
+
+data_heat <- data_heat %>%
+  mutate(
+    gene_pfam_wrapped = str_wrap(gene_pfam, width = 45)
+  ) %>% 
+  filter(organism == "Micractinium\nconductrix")
+
+data_heat
+
+# 2. Heatmap: each gene is a row, color = log2FoldChange
+
+andrea_p2 <- ggplot(
+  data_heat,
+  aes(x = "log2FC", y = gene_pfam, fill = log2FoldChange)
+  ) +
+  geom_tile() +
+
+  # ← Add both FC2_status + 1-decimal FC number
+  geom_text(aes(label = label_status_fc), size = 4) +
+
+  facet_wrap(~ organism, scales = "free_y") +
+  scale_fill_gradient2(
+    low  = "indianred1",
+    mid  = "white",
+    high = "darkolivegreen2",
+    midpoint = 0
+  ) +
+  labs(
+    x = "",
+    y = "Gene | Pfam description",
+    fill = "log2FC"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_blank(),
+    axis.title.x = element_blank(),
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    axis.text.y = element_text(size = 10),
+    strip.text = element_text(size = 14, face = "bold")
+  )
+
+
+
+andrea_p2
+
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM_micco.svg",
+       andrea_p2, width = 12, height = 8)
+       
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM_micco.png",
+       andrea_p2, width = 12, height = 8, dpi = 300)
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM_micco.pdf",
+       andrea_p2, width = 12, height = 8)
+
+
+
+
+
+
+andrea_p2_scatter <- ggplot(
+  data_heat,
+  aes(x = log2FoldChange, y = gene_pfam, fill = log2FoldChange)
+) +
+  geom_point(shape = 21, color = "grey30", size = 5, alpha = 0.9) +
+  #geom_text(aes(label = label_status_fc), size = 4, nudge_x = 0.15) +
+  facet_wrap(~ organism, scales = "free_y") +
+  scale_fill_gradient2(
+    low  = "indianred1",
+    mid  = "white",
+    high = "darkolivegreen2",
+    midpoint = 0
+  ) +
+  labs(
+    x = "log2FC",
+    y = "Gene | Pfam description",
+    fill = "log2FC"
+  ) +
+  theme_minimal() +
+  theme(
+    panel.grid.major = element_line(color = "grey80", linewidth = 0.4),
+    panel.grid.minor = element_line(color = "grey90", linewidth = 0.2),
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    axis.text.y = element_text(size = 11),
+    strip.text = element_text(size = 14, face = "bold")
+  )
+
+
+
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM_micco_scatter.svg",
+       andrea_p2_scatter, width = 12, height = 8)
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM_micco_scatter.png",
+       andrea_p2_scatter, width = 12, height = 8, dpi = 300)
+ggsave("/home/juery/bork3/Andrea_CCm_genes/CCM_genes/andrea_Heatmap_CCM_micco_scatter.pdf",
+       andrea_p2_scatter, width = 12, height = 8)
+
+
+```
